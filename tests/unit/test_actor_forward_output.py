@@ -28,6 +28,7 @@ so a one-token shift between the logits, the labels and the action span fails he
 import pytest
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from molt.models import Actor
@@ -114,6 +115,74 @@ def test_forward_scores_token_t_plus_1_under_the_logits_of_token_t(packing, top_
     if top_k:
         top_log_probs = TABLE[SEQUENCES[:, :-1, None], TOP_IDS] / TEMPERATURE * real[..., None]
         assert torch.equal(out["action_top_log_probs"], top_log_probs[:, -3:])
+
+
+class _TableHeadLM(_TableLM):
+    """The table model as --actor.chunked_log_probs reads it: the final hidden state is the one-hot current
+    token and the output head's weight holds the table, so the head turns a hidden row into its table row.
+    Like an AutoModel forward, it projects only the last ``logits_to_keep`` positions."""
+
+    def __init__(self):
+        super().__init__()
+        self.lm_head = nn.Linear(V, V, bias=False, dtype=torch.bfloat16)
+        self.lm_head.weight.data.copy_(TABLE.T)
+
+    def get_output_embeddings(self):
+        return self.lm_head
+
+    flat_hidden = False  # a packed model may return the hidden state without the batch axis
+
+    def forward(self, input_ids, logits_to_keep=0, output_hidden_states=False, **kwargs):
+        hidden = F.one_hot(input_ids, V).to(torch.bfloat16)
+        logits = self.lm_head(hidden[..., -logits_to_keep:, :] if logits_to_keep else hidden)
+        if self.flat_hidden:
+            hidden = hidden.flatten(0, 1)
+        return {"logits": logits, "hidden_states": hidden if output_hidden_states else None}
+
+
+@pytest.mark.parametrize(
+    "packing, flat_hidden, flat_labels",
+    [(False, False, False), (True, False, False), (True, True, False), (False, False, True)],
+)
+def test_chunked_log_probs_score_token_t_plus_1_without_the_logits(monkeypatch, packing, flat_hidden, flat_labels):
+    actor = Actor(_TableHeadLM(), packing_samples=packing, chunked_log_probs=True)
+    actor.model.flat_hidden = flat_hidden
+    if flat_labels:  # a context-parallel forward can hand the labels back without the hidden state's batch axis
+        backbone = actor._forward_backbone
+
+        def backbone_with_flat_labels(*args, **kwargs):
+            output, labels, *rest = backbone(*args, **kwargs)
+            return output, labels.flatten(), *rest
+
+        monkeypatch.setattr(actor, "_forward_backbone", backbone_with_flat_labels)
+    out = actor(SEQUENCES, ACTION_MASK, attention_mask=ATTENTION_MASK)
+
+    real = ATTENTION_MASK[:, :-1] if packing else torch.ones_like(ATTENTION_MASK[:, :-1])
+    log_probs = TABLE[SEQUENCES[:, :-1], SEQUENCES[:, 1:]] * real
+    assert out["logits"].shape[-2] == 1  # the model projected the last position only
+    assert out["log_probs"].dtype == torch.float32
+    assert torch.equal(out["log_probs"], log_probs)
+    assert torch.equal(out["action_log_probs"], log_probs[:, -3:] * ACTION_MASK)
+
+
+def test_chunked_log_probs_match_the_logits_path_in_value_and_gradient():
+    torch.manual_seed(0)
+    sequences = torch.randint(V, (3, 400))  # 1200 rows: three of AutoModel's 512-row chunks
+    token_weights = torch.randn(3, 399)
+    log_probs, head_grads = [], []
+    for chunked in (False, True):
+        actor = Actor(_TableHeadLM(), chunked_log_probs=chunked)
+        out = actor(sequences, attention_mask=torch.ones_like(sequences))
+        (out["log_probs"] * token_weights).sum().backward()
+        log_probs.append(out["log_probs"].detach())
+        head_grads.append(actor.model.lm_head.weight.grad.float())
+        with torch.no_grad():  # the reference model's forward
+            assert torch.equal(actor(sequences, attention_mask=torch.ones_like(sequences))["log_probs"], log_probs[-1])
+
+    assert torch.equal(log_probs[0], log_probs[1])
+    # Not to the bit: the logits path rounds the logits' gradient to bf16 before the head's backward and
+    # the chunked loss sums its chunks' weight gradients in fp32.
+    assert (head_grads[0] - head_grads[1]).norm() < 0.02 * head_grads[0].norm()
 
 
 class _TableMtpLM(_TableLM):

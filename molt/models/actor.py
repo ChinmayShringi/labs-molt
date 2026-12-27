@@ -52,7 +52,8 @@ class Actor(BaseModel):
 
         Always returns an ``_AttrDict`` (key- and attribute-accessible) with:
 
-        - ``logits``:           model logits (TP-sharded DTensor unless gathered).
+        - ``logits``:           model logits (TP-sharded DTensor unless gathered; the last position
+                                only under ``chunked_log_probs``).
         - ``log_probs``:        ``[B, S-1]`` log-probs of the realized next tokens.
         - ``action_log_probs``: ``[B, num_actions]`` masked to the generated span —
                                 only when ``action_mask`` is given (RL / reference).
@@ -63,7 +64,13 @@ class Actor(BaseModel):
         - ``aux_loss``:         MoE load-balancing loss — only for NeMo custom MoE.
         """
         output, rolled_sequences, cp_forward, indices, batch, seqlen = self._forward_backbone(
-            sequences, attention_mask, position_ids, cp_context_stack, mm_inputs, routed_experts=routed_experts
+            sequences,
+            attention_mask,
+            position_ids,
+            cp_context_stack,
+            mm_inputs,
+            output_hidden_states=self.chunked_log_probs,
+            routed_experts=routed_experts,
         )
         logits = output["logits"]
         fp32_logits = None
@@ -110,7 +117,30 @@ class Actor(BaseModel):
                 raise NotImplementedError("top-k log-probs (score centering) need fsdp.tp_size == 1")
             ids = to_label_layout(F.pad(top_ids, (0, 0, 0, 1)))
             targets = torch.cat([rolled_sequences.unsqueeze(-1), ids], dim=-1)
-        if isinstance(logits, DTensor):
+        if self.chunked_log_probs:
+            # --actor.chunked_log_probs: AutoModel's chunked cross-entropy runs the output head on a chunk
+            # of the final hidden state's rows at a time and recomputes each chunk in backward, so neither
+            # the [tokens, vocab] logits nor a gradient of that size is built. A head weight FSDP has
+            # resharded is gathered with its gradient reduced over the ranks that shard it, like every
+            # weight the forward itself uses.
+            from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+            from nemo_automodel.components.loss.utils import calculate_loss
+            from nemo_automodel.components.training.model_output_utils import get_final_hidden_states
+
+            hidden = get_final_hidden_states(output)
+            head_weight = self.model.get_output_embeddings().weight
+            # One log-prob per row of the hidden state, in its layout: the shape the logits path returns.
+            # The labels can differ from it by the batch axis (packed samples, context parallelism).
+            rows = hidden.shape[:-1]
+            all_log_probs = -calculate_loss(
+                ChunkedCrossEntropy(compile=False, reduction="none"),
+                logits=logits,  # of the last position only: gives the loss the head's logits dtype
+                labels=targets.reshape(rows),
+                model=self.model,
+                hidden_states=hidden,
+                grad_reduce_group=head_weight.device_mesh.get_group() if isinstance(head_weight, DTensor) else None,
+            ).reshape(rows)
+        elif isinstance(logits, DTensor):
             all_log_probs = log_probs_from_vocab_parallel_logits(logits, targets, temperature=self.temperature)
         else:
             # Outside CP reuse the entropy's fp32 copy; otherwise pass the raw bf16 logits:

@@ -15,6 +15,7 @@ FSDP2 shards the storage of every parameter. Three forms of parallelism divide t
 | Expert | `--fsdp.ep_size 8` | MoE experts across GPUs, with each token routed to its expert | The model is MoE. The largest ones use `256`. |
 | Context | `--fsdp.cp_size 8` | One long sequence | Sequences reach 32K tokens and beyond |
 | Optimizer offload | `--fsdp.offload optimizer` | Moves the Adam state to CPU memory | GPU memory is the limit |
+| Chunked log-probs | `--actor.chunked_log_probs` | Runs the output head on a chunk of token rows at a time | The vocabulary is large and the logits fill the GPU |
 
 Context parallelism is delegated to AutoModel, so each model gets the sharding its attention needs:
 round-robin for hybrid SSM and linear-attention models such as Nemotron-Omni and Qwen3.5-MoE, and
@@ -22,6 +23,17 @@ flat THD streams for sparse-attention models such as GLM-5.2. Vision towers and 
 shard with the sequence, so `--fsdp.cp_size` composes with `--data.image_key` and
 `--train.routing_replay`. Sample packing, `--fsdp.packing_samples`, is text-only and off by
 default. Under context parallelism it takes the THD path.
+
+`--actor.chunked_log_probs` scores the sampled tokens with AutoModel's chunked cross-entropy, in
+the actor and the reference model. The model returns its final hidden state instead of the logits,
+and the output head runs on 512 token rows at a time, each chunk recomputed in backward. The
+`[tokens, vocab]` logits and their gradient are never built: at 16K tokens per micro-batch and a
+248K vocabulary those are 7.5 GiB each in bf16. The loss returns the sampled token's log-prob only,
+so the flag needs `--rollout.temperature 1.0`, no `--actor.entropy_coef` and no score centering,
+and also `--fsdp.tp_size 1`, a model whose forward takes `logits_to_keep` (every AutoModel family
+with a recipe here) and an output head without a LoRA adapter. It is another log-prob kernel than
+the default one: the two differ in the last bit on a few percent of the tokens, so a run held to a
+bitwise match with the rollout keeps the flag off.
 
 ## Model backend and optimizer
 

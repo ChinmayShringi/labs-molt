@@ -146,6 +146,7 @@ class ReferenceModelActor(BaseModelActor):
             activation_checkpointing=False,
             packing_samples=strategy.args.fsdp.packing_samples,
             temperature=strategy.args.rollout.temperature,
+            chunked_log_probs=strategy.args.actor.chunked_log_probs,
             # Keep reference numerics on the same AutoModel path as the
             # trainable actor. Custom AutoModel Llama is not fp32/bf16 forward
             # equivalent under autocast, so bf16 ref makes step-0 KL non-zero.

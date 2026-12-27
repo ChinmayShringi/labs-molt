@@ -328,6 +328,16 @@ if __name__ == "__main__":
         help="Activation-checkpointing mode (string): 'full' = full-block AC (AutoModel "
         "recipe default), 'selective' = TorchTitan per-op AC, 'none'/'off'/'' = disable.",
     )
+    parser.add_argument(
+        "--actor.chunked_log_probs",
+        action="store_true",
+        default=False,
+        help="Score the sampled tokens with AutoModel's chunked cross-entropy, in the actor and the reference "
+        "model: the output head runs on a chunk of the final hidden state's rows at a time, so the "
+        "[tokens, vocab] logits and their gradient are never built. Reduces the trainer's memory on a large "
+        "vocabulary. Needs --fsdp.tp_size 1, --rollout.temperature 1.0, no --actor.entropy_coef and no score "
+        "centering.",
+    )
     parser.add_argument("--actor.aux_loss_coef", type=float, default=0, help="MoE balancing loss")
     parser.add_argument(
         "--actor.freezing_steps",
@@ -1242,6 +1252,20 @@ if __name__ == "__main__":
             raise ValueError("score centering needs --rollout.top_p 1.0 and --rollout.temperature > 0")
         if args.fsdp.tp_size > 1:
             raise ValueError("score centering requires --fsdp.tp_size 1 (the head is not vocab-parallel yet)")
+
+    if args.actor.chunked_log_probs and (
+        args.fsdp.tp_size > 1
+        or args.rollout.temperature != 1.0
+        or args.actor.entropy_coef
+        or args.algo.advantage.score_centering_top_k
+    ):
+        # AutoModel's chunked cross-entropy returns the sampled token's log-prob at the head's own
+        # temperature, from a head that is not vocab-parallel; the entropy and the score-centering
+        # candidates need the rest of each row.
+        raise ValueError(
+            "--actor.chunked_log_probs needs --fsdp.tp_size 1, --rollout.temperature 1.0, no --actor.entropy_coef "
+            "and no --algo.advantage.score_centering_top_k"
+        )
 
     # Score centering is itself the off-policy correction (the centered score is unbiased under the
     # rollout policy), so it may train async / partial rollouts without an importance ratio.

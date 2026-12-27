@@ -281,6 +281,7 @@ class BaseModel(nn.Module):
         activation_checkpointing: Union[bool, str] = False,
         packing_samples: bool = False,
         temperature: float = 1.0,
+        chunked_log_probs: bool = False,
         freeze_visual_encoder: bool = False,
         freeze_moe_router: bool = False,
         freeze_ngram_embedding: bool = False,
@@ -299,6 +300,7 @@ class BaseModel(nn.Module):
             unexpected = ", ".join(sorted(kwargs))
             raise TypeError(f"Unexpected {type(self).__name__} keyword argument(s): {unexpected}")
         self.temperature = temperature
+        self.chunked_log_probs = chunked_log_probs
         self.packing_samples = packing_samples
         self.device_mesh = device_mesh
         # HybridEP all-gathers a [tokens, experts] routing map, so every rank in an EP
@@ -902,7 +904,9 @@ class BaseModel(nn.Module):
                 **mm_inputs,
             )
             if output_hidden_states:
-                forward_kwargs["output_hidden_states"] = True
+                # AutoModel's convention for a loss that runs the output head itself: the final hidden
+                # state comes back, and the head projects the last position only.
+                forward_kwargs.update(output_hidden_states=True, logits_to_keep=1)
             with replay_ctx:
                 output = self.model(**forward_kwargs)
         # AutoModel's custom MoE/LLM models (e.g. Qwen3MoeForCausalLM) return a

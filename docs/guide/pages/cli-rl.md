@@ -37,6 +37,7 @@
 | `--actor.max_norm` | `1.0` | Gradient clipping |
 | `--actor.model_name_or_path` |  | HF model name or path |
 | `--actor.gradient_checkpoint` | `"full"` | Activation-checkpointing mode (string): 'full' = full-block AC (AutoModel recipe default), 'selective' = TorchTitan per-op AC, 'none'/'off'/'' = disable. |
+| `--actor.chunked_log_probs` | `False` | Score the sampled tokens with AutoModel's chunked cross-entropy, in the actor and the reference model: the output head runs on a chunk of the final hidden state's rows at a time, so the [tokens, vocab] logits and their gradient are never built. Reduces the trainer's memory on a large vocabulary. Needs --fsdp.tp_size 1, --rollout.temperature 1.0, no --actor.entropy_coef and no score centering. |
 | `--actor.aux_loss_coef` | `0` | MoE balancing loss |
 | `--actor.freezing_steps` | `0` | Critic warmup: freeze the actor's policy update for the first N optimizer steps so the value model fits the initial rollouts before its early, high-variance advantages move the policy. The critic keeps training while frozen. 0 disables; only applies with --algo.advantage.estimator gae. |
 | `--actor.freeze_visual_encoder` | `False` | Freeze vision encoder weights (only train language model). Reduces the trainer's memory; the weight sync still sends them. |

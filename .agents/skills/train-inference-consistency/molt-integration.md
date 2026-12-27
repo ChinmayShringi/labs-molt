@@ -64,6 +64,9 @@ equal: [contracts.md](contracts.md); how to build the trainer side: [training-si
   runs instead — two trainer scorer kernels to inventory. The TP variant
   `log_probs_from_vocab_parallel_logits` in `molt/trainer/fsdp/packing.py` has an all-reduce order that is
   part of the contract.
+- `--actor.chunked_log_probs` replaces the head GEMM and the scorer with AutoModel's chunked cross-entropy:
+  the head runs on 512 rows at a time and `F.cross_entropy` scores each fp32 chunk — one rounding apart from
+  `gather − logsumexp` on a few percent of the tokens, so the flag is off the bitwise contract.
 - The engine scorer is a third kernel: the sampler's own logprob kernel over the sampler's logits, which
   batch-invariant mode's aten overrides do not reach, and whose logits dtype depends on whether a logits
   processor is active (molt's default `min_tokens=1` is one while a stop token exists). Call the kernel the

@@ -750,6 +750,7 @@ class PolicyModelActor(BaseModelActor):
             activation_checkpointing=args.actor.gradient_checkpoint,
             packing_samples=strategy.args.fsdp.packing_samples,
             temperature=strategy.args.rollout.temperature,
+            chunked_log_probs=args.actor.chunked_log_probs,
             freeze_visual_encoder=getattr(strategy.args.actor, "freeze_visual_encoder", False),
             freeze_moe_router=getattr(strategy.args.actor, "freeze_moe_router", False),
             freeze_ngram_embedding=args.actor.freeze_ngram_embedding,
